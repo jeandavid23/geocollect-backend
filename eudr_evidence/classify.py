@@ -14,7 +14,7 @@ sources, la concordance des pertes, les aires protégées et la matrice RDUE (r�
               (WHISP : usage agricole établi avant la date butoir), OU forêt 2020 sans perte (si align_whisp désactivé),
               et aucune aire protégée ni illégalité.
 """
-from .catalog import FOREST_LABELS, LOSS_LABELS, FOREST_SOURCES
+from .catalog import COMMODITY_LABELS, FOREST_LABELS, LOSS_LABELS, FOREST_SOURCES
 
 ORDER = {"faible": 0, "a_verifier": 1, "eleve": 2}
 WHISP_TO_OURS = {"low": "faible", "more_info_needed": "a_verifier", "high": "eleve"}
@@ -50,14 +50,16 @@ def classify(evidence, context=None, t=None):
     t = t or thresholds()
     context = context or {}
     if evidence.get("error"):
-        return {"risk": "a_verifier", "score": 0, "forest2020": "non", "reasons": ["no_data"],
+        return {"risk": "a_verifier", "score": 0, "score_detail": None, "forest2020": "non", "reasons": ["no_data"],
                 "justification": {"fr": evidence["error"], "en": "Plot outside the analysis grid (no pixel)."}}
 
     state, voters, available = forest_vote(evidence, t)
     loss = evidence.get("loss_post2020", {})
     loss_sources = [s for s, v in loss.items() if v["ha"] >= t["min_loss_ha"] or v["pct"] >= t["min_loss_pct"]]
     union_ok = evidence["loss_post2020_ha"] >= t["min_loss_ha"] or evidence["loss_post2020_pct"] >= t["min_loss_pct"]
-    commodity = max([c["pct"] for c in evidence.get("commodity2020", {}).values()] or [0.0])
+    crops = evidence.get("commodity2020", {})
+    top_crop = max(crops, key=lambda k: crops[k]["pct"]) if crops else None
+    commodity = crops[top_crop]["pct"] if top_crop else 0.0
     predist = max(list(evidence.get("predisturbance_pct", {}).values()) or [0.0])
     agri_before = t["align_whisp"] and (commodity > t["commodity_share_low"] or predist > t["predisturbance_share_low"])
 
@@ -87,19 +89,13 @@ def classify(evidence, context=None, t=None):
         risk = "faible"
         reasons.append("no_forest_2020" if state == "non" else ("agri_before_cutoff" if agri_before else "forest_no_loss"))
 
-    # Score de convergence (0-100) : force des preuves en faveur d'un risque de déforestation
-    f_strength = (len(voters) / len(available)) if available else 0.0
-    if "jrc_gfc2020" in voters:
-        f_strength = min(1.0, f_strength + 0.15)
-    l_strength = min(1.0, len(loss_sources) / 2.0) if state != "non" else 0.0
-    ctx = 1.0 if (illegal or pa_pct >= t["protected_high_pct"]) else (0.5 if pa_pct > 0 else 0.0)
-    base = 0.45 * f_strength + 0.55 * l_strength
-    if agri_before:
-        base *= 0.5
-    score = int(round(100 * max(ctx, base)))
+    # Score final : somme des points de chaque couche (score.py, barème config.SCORE_WEIGHTS) — preuve détaillée
+    from .score import score_breakdown
+    detail = score_breakdown(evidence, context, t, forest_state=state)
+    score = detail["total"]
 
     return {
-        "risk": risk, "score": score, "reasons": reasons,
+        "risk": risk, "score": score, "score_detail": detail, "reasons": reasons,
         "forest2020": state, "forest2020_votes": len(voters), "forest2020_sources": voters,
         "forest2020_available": available,
         "loss_sources": loss_sources, "loss_post2020_ha": evidence["loss_post2020_ha"],
@@ -107,7 +103,7 @@ def classify(evidence, context=None, t=None):
         "protected_max_pct": pa_pct, "rdue_illegal": illegal,
         "whisp_like": whisp_like(evidence, t),
         "justification": justification(state, voters, loss_sources, loss, evidence, protected, rdue, agri_before,
-                                       commodity, predist),
+                                       commodity, predist, COMMODITY_LABELS.get(top_crop, top_crop)),
     }
 
 
@@ -124,13 +120,17 @@ def whisp_like(evidence, t):
     return "high" if ind4 else "more_info_needed"
 
 
-def justification(state, voters, loss_sources, loss, evidence, protected, rdue, agri_before, commodity, predist):
+def justification(state, voters, loss_sources, loss, evidence, protected, rdue, agri_before, commodity, predist,
+                  crop=None):
     """Phrase courte, lisible par un auditeur, en français et en anglais."""
     fr, en = [], []
     if voters:
         names = " et ".join(FOREST_LABELS[s] for s in voters)
-        fr.append(f"Forêt 2020 selon {names}")
-        en.append(f"Forest in 2020 according to {names.replace(' et ', ' and ')}")
+        primary = (evidence.get("forest_type2020") or {}).get("primaire", 0)
+        extra_fr = f" (dont forêt primaire sur {primary:.0f} % selon JRC GFT)" if primary >= 1 else ""
+        extra_en = f" (including primary forest on {primary:.0f}% according to JRC GFT)" if primary >= 1 else ""
+        fr.append(f"Forêt 2020 selon {names}{extra_fr}")
+        en.append(f"Forest in 2020 according to {names.replace(' et ', ' and ')}{extra_en}")
     else:
         fr.append("Pas de forêt en 2020 selon les sources disponibles")
         en.append("No forest in 2020 according to available sources")
@@ -146,8 +146,9 @@ def justification(state, voters, loss_sources, loss, evidence, protected, rdue, 
         en.append("no loss detected after 2020")
     if agri_before:
         if commodity > predist:
-            fr.append(f"culture en 2020 sur {commodity:.0f} % de la parcelle (usage agricole établi avant la date butoir)")
-            en.append(f"crop in 2020 on {commodity:.0f}% of the plot (agricultural use before the cut-off date)")
+            what = f" ({crop})" if crop else ""
+            fr.append(f"culture en 2020{what} sur {commodity:.0f} % de la parcelle (usage agricole établi avant la date butoir)")
+            en.append(f"crop in 2020{what} on {commodity:.0f}% of the plot (agricultural use before the cut-off date)")
         else:
             fr.append(f"perturbation avant 2020 sur {predist:.0f} % de la parcelle (usage agricole probable avant la date butoir)")
             en.append(f"disturbance before 2020 on {predist:.0f}% of the plot (likely agricultural use before the cut-off date)")

@@ -59,7 +59,7 @@ def geodesic_area_ha(geom):
         total = 0.0
         for poly in polygons(geom):
             for k, ring in enumerate(poly):
-                lons, lats = zip(*ring)
+                lons, lats = [pt[0] for pt in ring], [pt[1] for pt in ring]     # ignore l'altitude (x, y, z)
                 a, _ = g.polygon_area_perimeter(lons, lats)
                 total += abs(a) if k == 0 else -abs(a)
         return total / 10000.0

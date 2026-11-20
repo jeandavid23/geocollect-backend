@@ -6,7 +6,7 @@ Les textes sont regroupés dans TXT pour la future version anglaise.
 """
 import datetime
 
-from .catalog import FOREST_LABELS as SOURCE_FOREST_LABELS, LOSS_LABELS
+from .catalog import COMMODITY_LABELS, FOREST_LABELS as SOURCE_FOREST_LABELS, LOSS_LABELS
 from .config import FOREST_LABELS, RISK_LABELS
 
 TXT = {
@@ -24,9 +24,14 @@ TXT = {
         "une même perte vue par plusieurs sources n'est comptée qu'une fois (union des pixels).",
         "4. Contexte : usage agricole établi avant la date butoir (cultures, perturbations antérieures), aires "
         "protégées (WDPA, KBA), domaine forestier national (forêts classées, parcs, enclaves).",
-        "5. Classement : risque faible, à vérifier ou élevé, avec un score de convergence (0 à 100) et une "
-        "justification lisible. La logique suit celle de l'outil WHISP de la FAO pour les cultures pérennes "
-        "(cacao, café).",
+        "5. Classement : risque faible, à vérifier ou élevé, fixé par des règles qui suivent celles de l'outil WHISP "
+        "de la FAO pour les cultures pérennes (cacao, café), avec une justification lisible.",
+        "6. Score final (0 à 100) : somme des points apportés par CHAQUE couche selon un barème fixe et publié "
+        "(forêt 2020 : 35 points au plus, pertes après 2020 : 45 — Hansen, TMF, RADD, GLAD-L —, contexte : 20 ; une "
+        "culture établie avant la date "
+        "butoir retire des points). Le détail par couche figure pour chaque parcelle : ce que la couche a observé "
+        "et les points qu'elle apporte. Une couche non disponible est indiquée comme telle. Le score mesure la "
+        "force des preuves et justifie le niveau de risque.",
     ],
     "limits": [
         "Résolution des données de 10 à 30 m : les petites parcelles et les bordures sont mesurées avec une "
@@ -146,6 +151,7 @@ REASON_ACTIONS = {
 DECISIONS = {
     "confirmer": "Risque confirmé", "lever": "Risque levé", "visite": "Visite terrain demandée",
     "documents": "Documents demandés", "exclure": "Parcelle exclue du lot",
+    "verification_visuelle": "Vérification visuelle (Collect Earth Online)",
 }
 CONCORDANCE_LABELS = {"concordant": "Concordant", "plus_strict": "Plus strict que WHISP",
                       "moins_strict": "Moins strict que WHISP", "non_calcule": "Non calculé"}
@@ -154,6 +160,11 @@ RISK_COLORS = {"faible": "#2c6741", "a_verifier": "#e08a1e", "eleve": "#9b1c1c"}
 # Couleur de risque employée comme TEXTE sur fond blanc (contraste ≥ 4,5:1 ; l'orange seul est trop pâle)
 RISK_TEXT_COLORS = {"faible": "#2c6741", "a_verifier": "#9a520c", "eleve": "#9b1c1c"}
 SOURCE_LABELS = {**SOURCE_FOREST_LABELS, **LOSS_LABELS}
+SCORE_SHORT = {**{f"forest:{k}": f"{v} forêt" for k, v in SOURCE_FOREST_LABELS.items()},
+               **{f"loss:{k}": f"{v} perte" for k, v in LOSS_LABELS.items()},
+               **{f"crop:{k}": v for k, v in COMMODITY_LABELS.items()},
+               "crop:predisturbance": "perturbation avant 2020", "context:rdue_illegal": "illégalité RDUE",
+               "context:protected": "aire protégée"}
 
 TRACES_DECIMALS = 6
 TRACES_MAX_TEXT = 255
@@ -214,6 +225,25 @@ def _years(v):
     return str(first) if first == last else f"{first}-{last}"
 
 
+def score_text(detail):
+    """« JRC 2020 +10 ; Hansen perte +12 ; cacao BNETD −15 = 7 » : couches qui apportent des points, puis le total."""
+    if not detail:
+        return ""
+    parts = [f"{SCORE_SHORT.get(l['key'], l['label'])} {'+' if l['points'] > 0 else '−'}{abs(l['points'])}"
+             for l in detail["lines"] if l["points"]]
+    return (" ; ".join(parts) or "aucune couche ne signale de risque") + f" = {detail['total']}"
+
+
+def score_rows(detail):
+    """Lignes du tableau de preuve d'une parcelle : (couche, observation, points, maximum)."""
+    rows = []
+    for l in (detail or {}).get("lines") or []:
+        pts = "—" if l["points"] is None else (f"+{l['points']}" if l["points"] > 0 else
+                                                 (f"−{abs(l['points'])}" if l["points"] < 0 else "0"))
+        rows.append((l["label"], l["observation"], pts, l["max"]))
+    return rows
+
+
 def flat_row(r, decisions=None):
     """Ligne « à plat » d'une parcelle : toutes les colonnes de preuve (Excel, GeoJSON) — mêmes colonnes que GeoCollect."""
     c, e, ctx = r.get("classification") or {}, r.get("evidence") or {}, r.get("context") or {}
@@ -226,11 +256,12 @@ def flat_row(r, decisions=None):
         "surface_ha": e.get("area_ha", rep.get("area_ha")), "geometrie": rep.get("kind", ""),
         "rejetee": "OUI" if r.get("rejected") else "NON", "motif_rejet": " ; ".join(r.get("reasons") or []),
         "risque": RISK_LABELS["fr"].get(c.get("risk"), ""), "score_convergence": c.get("score"),
+        "detail_score": score_text(c.get("score_detail")),
         "foret_2020": FOREST_LABELS["fr"].get(c.get("forest2020"), ""),
         "votes_foret_2020": f"{c['forest2020_votes']}/{len(c.get('forest2020_available') or [])}" if c else "",
         "sources_foret_2020": ", ".join(SOURCE_LABELS.get(s, s) for s in c.get("forest2020_sources") or []),
     }
-    for s in ("jrc_gfc2020", "tmf", "worldcover2020", "hansen"):
+    for s in ("jrc_gfc2020", "tmf", "worldcover2020", "hansen", "bnetd2020"):
         row[f"foret2020_{s}_pct"] = ((e.get("forest2020") or {}).get(s) or {}).get("pct")
     row["perte_post2020_ha"] = e.get("loss_post2020_ha")
     row["perte_post2020_pct"] = e.get("loss_post2020_pct")
@@ -240,6 +271,10 @@ def flat_row(r, decisions=None):
         row[f"perte_{s}_annees"] = _years(v)
     row["perturbation_avant_2020_pct"] = c.get("predisturbance_pct")
     row["culture_2020_pct"] = c.get("commodity2020_pct")
+    for k in ("primaire", "regeneration", "plantee"):
+        row[f"gft_{k}_pct"] = (e.get("forest_type2020") or {}).get(k)
+    for crop in ("plantation_tmf", "cacao_fdap", "cacao_eth", "cacao_bnetd"):
+        row[f"{crop}_pct"] = ((e.get("commodity2020") or {}).get(crop) or {}).get("pct")
     row["usage_agricole_avant_2021"] = ("OUI" if c.get("agri_before_cutoff") else "NON") if c else ""
     row["aires_protegees"] = " ; ".join(f"{z.get('name')} ({z.get('kind')}, {fmt_num(z.get('pct'), 1)} %)"
                                         for z in ctx.get("protected") or [])

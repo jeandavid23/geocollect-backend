@@ -11,7 +11,7 @@ from . import evidence as ev
 from .classify import classify
 from .config import thresholds
 from .geometry import GRID_RES, bbox, grid_for, rasterize, validate
-from .readers.base import TileSet, source_specs
+from .readers.base import OPTIONAL_LAYERS, TileSet, source_specs
 
 MAX_GROUP_DEG = 0.1      # cellule de regroupement : 0,1° (≈ 11 km) → une lecture par source et par cellule (≈ 1,5 Mpx à 10 m)
 
@@ -77,7 +77,7 @@ def analyze(features, backend_factory, env_factory=None, t=None, context_fn=None
                 except Exception:  # noqa: BLE001 — source injoignable : l'analyse continue sans elle (signalé)
                     ok = False
                 sets[name] = ts if ok else None
-                if not ok:
+                if not ok and name not in OPTIONAL_LAYERS:
                     with lock:
                         unavailable.add(name)
             for it in group:

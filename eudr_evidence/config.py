@@ -26,6 +26,23 @@ DEFAULTS = {
     "whisp_disturbance_after_pct": 10.0,
 }
 
+# ── Barème du score final (preuve couche par couche) ─────────────────────────────────────────────
+# Le score mesure la FORCE DES PREUVES d'un risque de déforestation ; le niveau de risque est fixé par les règles de
+# classify.py (logique WHISP). Chaque couche disponible apporte ses points ; une couche absente apparaît « non
+# disponible » sans points. Total borné à 0-100. Toute modification du barème doit changer SCORE_VERSION.
+SCORE_VERSION = "barème v2 du 2026-11-20"
+SCORE_WEIGHTS = {
+    # forêt au 31/12/2020 : la source « vote » forêt (part ≥ min_forest_share) → points pleins (total 35)
+    "forest2020": {"jrc_gfc2020": 10, "tmf": 7, "bnetd2020": 7, "worldcover2020": 6, "hansen": 5},
+    # perte après 2020 dans la forêt 2020 : la source dépasse min_loss_ha ou min_loss_pct → points pleins (total 45)
+    "loss_post2020": {"hansen": 10, "tmf_deforestation": 10, "radd": 10, "glad_l": 8, "tmf_degradation": 7},
+    # contexte : on retient le plus fort (max 20)
+    "context": {"rdue_illegal": 20, "protected_full": 20, "protected_partial": 10},
+    # usage agricole avant 2021 : points RETIRÉS quand la part dépasse commodity_share_low / predisturbance_share_low
+    "crop": {"plantation_tmf": -15, "cacao_fdap": -15, "cacao_eth": -15, "cacao_bnetd": -15, "cacao": -15, "palmier": -15, "hevea": -15},
+    "predisturbance": -10,
+}
+
 # ── Paramètres réglementaires (paramètres, jamais codés en dur ailleurs) ────────────────────────────
 REGULATION = {
     "regulation": "Règlement (UE) 2023/1115 (EUDR)",

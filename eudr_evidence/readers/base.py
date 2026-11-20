@@ -67,6 +67,40 @@ def _local_or_remote(remote_prefix, url):
     return local if os.path.exists(local) else remote_prefix + url
 
 
+# ── Cache des couches Earth Engine (BNETD 2020, cacao ETH, RADD, cacao FDaP) ──────────────────────────────────────
+# Ces couches n'existent que sur Earth Engine : l'outil hôte (plugin QGIS…) les exporte en GeoTIFF par cellule de
+# 0,1° autour des parcelles, avec le compte Earth Engine de l'utilisateur ; le moteur les lit ici comme des rasters
+# locaux. Sans fichier en cache, la couche n'est pas lue et le résultat est inchangé.
+GEE_CELL_DEG = 0.1
+GEE_CACHED_LAYERS = ("bnetd_lc2020", "cocoa_eth", "radd_cache", "fdp_cocoa_cache", "glad_cache")
+OPTIONAL_LAYERS = frozenset(GEE_CACHED_LAYERS)       # absence normale : jamais signalée comme « indisponible »
+
+
+def gee_cache_dir():
+    return os.environ.get("EUDR_GEE_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "eudr_evidence", "gee")
+
+
+def gee_cells(minx, miny, maxx, maxy):
+    """Cellules de 0,1° (indices ligne, colonne = floor(lat × 10), floor(lon × 10)) couvrant l'emprise."""
+    r0, r1 = int(math.floor(miny / GEE_CELL_DEG)), int(math.floor(maxy / GEE_CELL_DEG))
+    c0, c1 = int(math.floor(minx / GEE_CELL_DEG)), int(math.floor(maxx / GEE_CELL_DEG))
+    return [(r, c) for r in range(r0, r1 + 1) for c in range(c0, c1 + 1)]
+
+
+def gee_cell_bounds(cell):
+    r, c = cell
+    return (c * GEE_CELL_DEG, r * GEE_CELL_DEG, (c + 1) * GEE_CELL_DEG, (r + 1) * GEE_CELL_DEG)
+
+
+def gee_cache_path(layer, cell):
+    return os.path.join(gee_cache_dir(), f"{layer}_{cell[0]:+05d}_{cell[1]:+05d}.tif")
+
+
+def _gee_layer_cached(layer):
+    d = gee_cache_dir()
+    return os.path.isdir(d) and any(f.startswith(layer + "_") and f.endswith(".tif") for f in os.listdir(d))
+
+
 _dl_lock = threading.Lock()
 
 
@@ -114,7 +148,7 @@ def warm_tmf_cache(bounds, log=print):
     """Télécharge à l'avance les tuiles TMF d'une emprise (minx, miny, maxx, maxy) ; renvoie les chemins."""
     out = []
     for la, lo in tmf_tiles(*bounds):
-        for key in ("annual_change", "deforestation_year", "degradation_year"):
+        for key in ("annual_change", "deforestation_year", "degradation_year", "transition_subtypes"):
             log(f"TMF {key} {la}_{lo}…")
             out.append(tmf_local_path(key, la, lo, download=True))
     return out
@@ -134,7 +168,7 @@ def source_specs(remote_prefix):
     def tmf(key):
         return lambda b: [p for p in (tmf_local_path(key, la, lo) for la, lo in tmf_tiles(*b)) if p]
 
-    return {
+    specs = {
         "jrc_gfc2020": lambda b: [remote_prefix + catalog.JRC_GFC2020_COG],      # 40,5 Go : toujours lu à distance
         "worldcover2020": lambda b: [_local_or_remote(remote_prefix, catalog.WORLDCOVER_2020_HTTP.format(tile=t))
                                      for t in worldcover_tiles(*b)],
@@ -143,7 +177,14 @@ def source_specs(remote_prefix):
         "tmf_annual_2020": tmf("annual_change"),
         "tmf_deforestation": tmf("deforestation_year"),
         "tmf_degradation": tmf("degradation_year"),
-    }, v
+        "tmf_transition": tmf("transition_subtypes"),
+        "gft2020": lambda b: [remote_prefix + catalog.JRC_GFT2020_COG],          # 79 Go : toujours lu à distance
+    }
+    for layer in GEE_CACHED_LAYERS:
+        if _gee_layer_cached(layer):
+            specs[layer] = (lambda name: lambda b: [p for p in (gee_cache_path(name, c) for c in gee_cells(*b))
+                                                    if os.path.exists(p)])(layer)
+    return specs, v
 
 
 # ── Lecture et échantillonnage ───────────────────────────────────────────────────────────────────
