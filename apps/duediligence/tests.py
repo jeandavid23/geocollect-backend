@@ -1,5 +1,8 @@
 """Diligence raisonnée : API, cloisonnement, exécution (moteur simulé, sans réseau), décisions, import WHISP."""
+import os
 from unittest import mock
+
+os.environ.setdefault("DD_VHR_FICHES", "0")       # pas d'appel à Esri pendant les tests
 
 from django.test import TestCase
 from rest_framework.test import APIClient
@@ -132,3 +135,241 @@ class DueDiligenceTests(TestCase):
         from apps.accounts.tenancy import invalidate_tenant_cache
         invalidate_tenant_cache()
         self.assertEqual(self.c.get('/api/v1/dd/catalog/', **H).status_code, 403)
+
+
+class DeliverablesTests(TestCase):
+    """Livrables du plugin Deforestation check dans GeoCollect : Excel, Word, PDF, ZIP des preuves."""
+
+    def setUp(self):
+        import tempfile
+        from django.test import override_settings
+        self.tmp = tempfile.TemporaryDirectory()
+        self.settings_patch = override_settings(DD_DELIVERABLES_DIR=self.tmp.name)
+        self.settings_patch.enable()
+        DueDiligenceTests.setUp(self)
+
+    def tearDown(self):
+        self.settings_patch.disable()
+        self.tmp.cleanup()
+
+    run_analysis = DueDiligenceTests.run_analysis
+
+    def get(self, a, kind, client=None):
+        """Premier appel : génération lancée (202) — exécutée ici sur place ; second appel : le fichier."""
+        from . import deliverables
+        url = f'/api/v1/dd/analyses/{a.id}/livrables/{kind}/'
+        with mock.patch.object(deliverables, 'start', side_effect=lambda x: deliverables._job(x.pk, close=False)):
+            r = (client or self.c).get(url, **H)
+        return (client or self.c).get(url, **H) if r.status_code == 202 else r
+
+    def body(self, r):
+        return b''.join(r.streaming_content) if hasattr(r, 'streaming_content') else r.content
+
+    def test_quatre_livrables_avec_decisions_et_pieces_jointes(self):
+        import base64, io, zipfile
+        a = self.run_analysis()
+        key = a.get_results()[0]['id']
+        self.c.post(f'/api/v1/dd/analyses/{a.id}/decisions/',
+                    {'parcel_key': key, 'decision': 'visite', 'comment': 'contrôle prévu', 'attachment_name': 'photo.jpg',
+                     'attachment_type': 'image/jpeg', 'attachment_data': base64.b64encode(b'JPEGDATA').decode()},
+                    format='json', **H)
+        for kind, ctype in (('excel', 'spreadsheet'), ('word', 'word'), ('pdf', 'pdf'), ('preuves', 'zip')):
+            r = self.get(a, kind)
+            self.assertEqual(r.status_code, 200, kind)
+            self.assertIn(ctype, r['Content-Type'], kind)
+        self.assertEqual(self.body(self.get(a, 'pdf'))[:5], b'%PDF-')
+        with zipfile.ZipFile(io.BytesIO(self.body(self.get(a, 'excel')))) as zf:
+            strings = zf.read('xl/sharedStrings.xml').decode('utf-8')
+        for text in ('P1', 'P1-P2', 'Visite terrain demandée', 'contrôle prévu', 'Parcelles à vérifier et à risque élevé'):
+            self.assertIn(text, strings)
+        with zipfile.ZipFile(io.BytesIO(self.body(self.get(a, 'preuves')))) as zf:
+            names = zf.namelist()
+            self.assertEqual(zf.read(next(n for n in names if n.endswith('photo.jpg'))), b'JPEGDATA')
+        for name in ('manifest.json', 'traces.geojson', 'corrections_geometrie.csv', 'EMPREINTES.txt'):
+            self.assertTrue(any(n.endswith(name) for n in names), name)
+
+    def test_regeneres_apres_une_nouvelle_decision(self):
+        import io, zipfile
+        a = self.run_analysis()
+        first = self.body(self.get(a, 'excel'))
+        self.assertEqual(self.body(self.get(a, 'excel')), first)                       # cache : même fichier
+        self.c.post(f'/api/v1/dd/analyses/{a.id}/decisions/',
+                    {'parcel_key': a.get_results()[1]['id'], 'decision': 'documents', 'comment': 'titre foncier'},
+                    format='json', **H)
+        with zipfile.ZipFile(io.BytesIO(self.body(self.get(a, 'excel')))) as zf:
+            self.assertIn('titre foncier', zf.read('xl/sharedStrings.xml').decode('utf-8'))
+
+    def test_generation_en_arriere_plan_202_puis_fichier(self):
+        from . import deliverables
+        a = self.run_analysis()
+        with mock.patch.object(deliverables, 'start') as start:
+            r = self.c.get(f'/api/v1/dd/analyses/{a.id}/livrables/pdf/', **H)
+        self.assertEqual(r.status_code, 202)
+        self.assertEqual(r.json()['status'], 'en_cours')
+        start.assert_called_once()
+        self.assertEqual(self.get(a, 'pdf').status_code, 200)
+
+    def test_echec_de_generation_signale(self):
+        from . import deliverables
+        a = self.run_analysis()
+        with mock.patch('dd_reports.deliverables_server.build', side_effect=RuntimeError('panne')):
+            r = self.get(a, 'word')
+        self.assertEqual(r.status_code, 500)
+        self.assertIn('Génération', r.json()['detail'])
+
+    def test_cloisonnement_type_inconnu_et_analyse_non_terminee(self):
+        a = self.run_analysis()
+        self.assertEqual(self.get(a, 'secret').status_code, 404)
+        u2 = User.objects.create_user(username='d', password='x-123456789', role='cooperative', cooperative=self.other)
+        c2 = APIClient(); c2.force_authenticate(u2)
+        self.assertEqual(self.get(a, 'excel', client=c2).status_code, 404)
+        DDAnalysis.objects.filter(pk=a.pk).update(status='running')
+        self.assertEqual(self.get(a, 'excel').status_code, 409)
+
+
+class ValidationTests(TestCase):
+    """Mesure de fiabilité (échantillon stratifié vérifié à l'aveugle, estimateurs d'Olofsson) dans GeoCollect."""
+
+    def setUp(self):
+        DueDiligenceTests.setUp(self)
+
+    run_analysis = DueDiligenceTests.run_analysis
+
+    def url(self, a, tail=''):
+        return f'/api/v1/dd/analyses/{a.id}/validation/{tail}'
+
+    def test_tirage_unique_fichiers_a_l_aveugle_import_et_resultat(self):
+        import csv, io
+        a = self.run_analysis()
+        r = self.c.post(self.url(a), {'total': 10}, format='json', **H)
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual(r.json()['n_sample'], 2)                         # 2 parcelles dans le lot de test
+        self.assertEqual(self.c.post(self.url(a), {'total': 10}, format='json', **H).status_code, 409)
+        text = self.c.get(self.url(a, 'fichiers/csv/'), **H).content.decode('utf-8-sig')
+        for word in ('faible', 'a_verifier', 'eleve', 'risque', 'score'):
+            self.assertNotIn(word, text.lower())                          # vérification à l'aveugle
+        geo = self.c.get(self.url(a, 'fichiers/geojson/'), **H).json()
+        self.assertEqual(len(geo['features']), 2)
+        rows = list(csv.DictReader(io.StringIO(text), delimiter=';'))
+        for row in rows:
+            row['reference'], row['source'], row['interprete'] = 'non', 'terrain', 'Ama'
+        out = io.StringIO()
+        w = csv.DictWriter(out, fieldnames=list(rows[0]), delimiter=';')
+        w.writeheader(); w.writerows(rows)
+        r = self.c.post(self.url(a, 'reponses/'), {'csv': out.getvalue()}, format='json', **H)
+        self.assertEqual(r.status_code, 200, r.content)
+        res = self.c.get(self.url(a), **H).json()
+        self.assertEqual(res['result']['n_used'], 2)
+        self.assertIn('Fiabilité mesurée sur 2 parcelles', res['summary'])
+        self.assertEqual(len(res['reference_sha256']), 64)
+
+    def test_reponse_invalide_refusee(self):
+        a = self.run_analysis()
+        self.c.post(self.url(a), {'total': 10}, format='json', **H)
+        r = self.c.post(self.url(a, 'reponses/'), {'csv': 'sample_id;reference\nV001;peut-être\n'}, format='json', **H)
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('peut-être', r.json()['detail'])
+
+    def test_sans_echantillon_et_cloisonnement(self):
+        a = self.run_analysis()
+        self.assertEqual(self.c.get(self.url(a), **H).json()['plan'], None)
+        self.assertEqual(self.c.post(self.url(a, 'reponses/'), {'csv': 'x'}, format='json', **H).status_code, 409)
+        u2 = User.objects.create_user(username='d2', password='x-123456789', role='cooperative', cooperative=self.other)
+        c2 = APIClient(); c2.force_authenticate(u2)
+        self.assertEqual(c2.post(self.url(a), {'total': 10}, format='json', **H).status_code, 404)
+
+    def test_fiabilite_dans_le_rapport_excel(self):
+        import io, zipfile, tempfile
+        from django.test import override_settings
+        from . import deliverables
+        a = self.run_analysis()
+        self.c.post(self.url(a), {'total': 10}, format='json', **H)
+        plan = a.validation.plan
+        lines = ['sample_id;reference'] + [f"{s['sample_id']};non" for s in plan['samples']]
+        self.c.post(self.url(a, 'reponses/'), {'csv': '\n'.join(lines)}, format='json', **H)
+        a.refresh_from_db()
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DD_DELIVERABLES_DIR=tmp):
+            path = deliverables.build(a)['excel']
+            with zipfile.ZipFile(path) as zf:
+                strings = zf.read('xl/sharedStrings.xml').decode('utf-8')
+        self.assertIn('Fiabilité mesurée sur 2 parcelles', strings)
+        self.assertNotIn('Mesure statistique à réaliser', strings)
+
+
+def fake_history(ee, parcels, out_dir, years, today, project, progress=None):
+    """Remplace Earth Engine : une planche et un historique.json par parcelle."""
+    import json as _json
+    from PIL import Image
+    from dd_reports import gee_history as gh
+    records = []
+    for p in parcels:
+        name = p['key'].replace(':', '_')
+        folder = os.path.join(out_dir, gh.HISTORY_DIR, name)
+        os.makedirs(folder, exist_ok=True)
+        Image.new('RGB', (50, 50), (30, 90, 40)).save(os.path.join(folder, 'planche.png'))
+        rec = {'parcel': {'key': p['key'], 'label': p['label'], 'risk': p.get('risk')}, 'generated_utc': '2026-12-04T10:00:00+00:00',
+               'years': [{'year': 2016, 'scenes': 50}, {'year': 2026, 'scenes': 60}],
+               'ndvi': {'reference': 0.7, 'worst_year': 2023, 'worst': 0.4, 'drop': 0.3, 'drop_after_cutoff': True},
+               'ndvi_text': 'Indice NDVI : baisse nette en 2023', 'planche': 'planche.png', 'planche_sha256': 'c' * 64}
+        with open(os.path.join(folder, gh.RECORD_NAME), 'w', encoding='utf-8') as fh:
+            _json.dump(rec, fh)
+        records.append({'folder': name, **rec})
+    return records, []
+
+
+class HistoryTests(TestCase):
+    """Historique satellite (Earth Engine) dans GeoCollect — Earth Engine simulé."""
+
+    def setUp(self):
+        import tempfile
+        from django.test import override_settings
+        self.tmp = tempfile.TemporaryDirectory()
+        self.patch = override_settings(DD_HISTORY_DIR=os.path.join(self.tmp.name, 'hist'),
+                                       DD_DELIVERABLES_DIR=os.path.join(self.tmp.name, 'livr'))
+        self.patch.enable()
+        DueDiligenceTests.setUp(self)
+
+    def tearDown(self):
+        self.patch.disable()
+        self.tmp.cleanup()
+
+    run_analysis = DueDiligenceTests.run_analysis
+
+    def start(self, a, body):
+        from . import history_service as hs
+        with mock.patch.object(hs, 'ee_connect', return_value=(object(), 'projet-test')), \
+                mock.patch('dd_reports.history_server.run_batch', side_effect=fake_history), \
+                mock.patch.object(hs, '_spawn', side_effect=lambda fn, *args: fn(*args)):
+            return self.c.post(f'/api/v1/dd/analyses/{a.id}/historique/', body, format='json', **H)
+
+    def test_parcelles_a_risque_planches_et_livrables(self):
+        import io, zipfile
+        from . import deliverables
+        a = self.run_analysis()
+        r = self.start(a, {'scope': 'risque'})
+        self.assertEqual(r.status_code, 202, r.content)
+        st = self.c.get(f'/api/v1/dd/analyses/{a.id}/historique/', **H).json()
+        self.assertEqual(st['state'], 'done')
+        self.assertEqual(len(st['records']), 2)                         # les 2 parcelles sont à risque
+        key = st['records'][0]['parcel_key']
+        png = self.c.get(f'/api/v1/dd/analyses/{a.id}/historique/planche/?parcel={key}', **H)
+        self.assertEqual(png.status_code, 200)
+        self.assertEqual(png['Content-Type'], 'image/png')
+        paths = deliverables.build(a)
+        with zipfile.ZipFile(paths['excel']) as zf:
+            self.assertIn('baisse nette', zf.read('xl/sharedStrings.xml').decode('utf-8'))
+        with zipfile.ZipFile(paths['preuves']) as zf:
+            self.assertTrue(any(n.endswith('planche.png') for n in zf.namelist()))
+
+    def test_une_seule_parcelle(self):
+        a = self.run_analysis()
+        key = a.get_results()[0]['id']
+        self.assertEqual(self.start(a, {'scope': 'parcelle', 'parcel_key': key}).status_code, 202)
+        st = self.c.get(f'/api/v1/dd/analyses/{a.id}/historique/', **H).json()
+        self.assertEqual([r['parcel_key'] for r in st['records']], [key])
+
+    def test_earth_engine_non_configure(self):
+        a = self.run_analysis()
+        r = self.c.post(f'/api/v1/dd/analyses/{a.id}/historique/', {'scope': 'risque'}, format='json', **H)
+        self.assertEqual(r.status_code, 409)
+        self.assertIn('Earth Engine', r.json()['detail'])

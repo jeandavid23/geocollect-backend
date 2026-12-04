@@ -15,6 +15,7 @@ sources, la concordance des pertes, les aires protégées et la matrice RDUE (r�
               et aucune aire protégée ni illégalité.
 """
 from .catalog import COMMODITY_LABELS, FOREST_LABELS, LOSS_LABELS, FOREST_SOURCES
+from .config import CROPS_NOT_FOR_RISK
 
 ORDER = {"faible": 0, "a_verifier": 1, "eleve": 2}
 WHISP_TO_OURS = {"low": "faible", "more_info_needed": "a_verifier", "high": "eleve"}
@@ -57,7 +58,7 @@ def classify(evidence, context=None, t=None):
     loss = evidence.get("loss_post2020", {})
     loss_sources = [s for s, v in loss.items() if v["ha"] >= t["min_loss_ha"] or v["pct"] >= t["min_loss_pct"]]
     union_ok = evidence["loss_post2020_ha"] >= t["min_loss_ha"] or evidence["loss_post2020_pct"] >= t["min_loss_pct"]
-    crops = evidence.get("commodity2020", {})
+    crops = risk_crops(evidence)
     top_crop = max(crops, key=lambda k: crops[k]["pct"]) if crops else None
     commodity = crops[top_crop]["pct"] if top_crop else 0.0
     predist = max(list(evidence.get("predisturbance_pct", {}).values()) or [0.0])
@@ -107,11 +108,16 @@ def classify(evidence, context=None, t=None):
     }
 
 
+def risk_crops(evidence):
+    """Cultures 2020 retenues pour le niveau de risque (sans les modèles FDaP, comme WHISP)."""
+    return {k: v for k, v in (evidence.get("commodity2020") or {}).items() if k not in CROPS_NOT_FOR_RISK}
+
+
 def whisp_like(evidence, t):
     """Réponse que donnerait la logique WHISP « cultures pérennes » sur NOS données (indicateurs 1 à 4)."""
     f = evidence.get("forest2020", {})
     ind1 = any(v["pct"] > t["whisp_treecover_pct"] for v in f.values())
-    ind2 = any(c["pct"] > t["commodity_share_low"] for c in evidence.get("commodity2020", {}).values())
+    ind2 = any(c["pct"] > t["commodity_share_low"] for c in risk_crops(evidence).values())
     ind3 = any(v > t["predisturbance_share_low"] for v in evidence.get("predisturbance_pct", {}).values())
     ind4 = any((v["pct"] + 100 * v["outside_forest_ha"] / evidence["area_ha"] if evidence["area_ha"] else v["pct"])
                > t["whisp_disturbance_after_pct"] for v in evidence.get("loss_post2020", {}).values())

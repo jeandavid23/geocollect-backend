@@ -6,3 +6,7 @@ staticfiles/
 media/
 .env
 .DS_Store
+
+# Base foncière (forêts classées, enclaves) : données privées, jamais dans ce dépôt public
+dd_reports/data/
+*.gpkg

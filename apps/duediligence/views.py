@@ -10,7 +10,16 @@ API de la diligence raisonnée (module de licence « due_diligence »).
   POST /api/v1/dd/analyses/<id>/decisions/         décision humaine (ajout seulement)
   GET  /api/v1/dd/analyses/<id>/whisp-export/      GeoJSON pour whisp.earthmap.org
   POST /api/v1/dd/analyses/<id>/whisp-import/      CSV de résultats WHISP → concordance
+  GET  /api/v1/dd/analyses/<id>/livrables/<k>/     livrables du plugin : excel, word, pdf, preuves (ZIP)
+  GET  /api/v1/dd/analyses/<id>/historique/        historique satellite (état, planches) ; POST {scope, parcel_key}
+  GET  /api/v1/dd/analyses/<id>/historique/planche/?parcel=<clé>     planche PNG d'une parcelle
+  GET  /api/v1/dd/analyses/<id>/validation/        mesure de fiabilité (plan, résultat) ; POST : tirer l'échantillon
+  GET  /api/v1/dd/analyses/<id>/validation/fichiers/<csv|geojson>/   échantillon à vérifier À L'AVEUGLE
+  POST /api/v1/dd/analyses/<id>/validation/reponses/                  {csv} vérifications → résultat
 """
+import logging
+import os
+
 from django.db import transaction
 from rest_framework import status
 from rest_framework.response import Response
@@ -20,6 +29,8 @@ from apps.accounts.models import ActivityLog
 from apps.accounts.permissions import IsCooperativeOrAdmin, module_required, resolve_cooperative, scope_to_cooperative
 from . import services
 from .models import DDAnalysis, DDDecision, DDSettings
+
+log = logging.getLogger(__name__)
 
 PERMS = [IsCooperativeOrAdmin, module_required('due_diligence')]
 MAX_ATTACHMENT = 3 * 1024 * 1024
@@ -213,3 +224,160 @@ class WhispImportView(APIView):
                                                       'mode': 'import CSV whisp.earthmap.org', 'matched': matched}}
         a.save()
         return Response({'matched': matched, 'rows': len(rows), 'summary': summary})
+
+
+class DeliverableView(APIView):
+    """Livrables du plugin Deforestation check : excel, word, pdf, preuves (ZIP avec empreintes)."""
+    permission_classes = PERMS
+
+    def get(self, request, pk, kind):
+        from django.http import FileResponse
+        from . import deliverables
+        if kind not in deliverables.KINDS:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        a = _get(request, pk)
+        if a is None:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        if a.status != 'done':
+            return Response({'detail': "L'analyse n'est pas terminée."}, status=status.HTTP_409_CONFLICT)
+        paths = deliverables.ready(a)
+        if paths is None:
+            error = deliverables.failed(a)
+            if not error:
+                deliverables.start(a)
+                paths, error = deliverables.ready(a), deliverables.failed(a)
+            if error:
+                deliverables.clear_failure(a)             # un nouveau clic relancera la génération
+                return Response({'detail': error}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            if paths is None:
+                return Response({'status': 'en_cours', 'detail': 'Génération des livrables en cours…'},
+                                status=status.HTTP_202_ACCEPTED)
+        path = paths[kind]
+        name, ctype = deliverables.KINDS[kind]
+        label = f"{deliverables.DOWNLOAD_NAMES[kind]} - {a.cooperative.name} - {a.created_at:%Y-%m-%d}"
+        return FileResponse(open(path, 'rb'), content_type=ctype, as_attachment=True,
+                            filename=f"{label}{os.path.splitext(name)[1]}")
+
+
+def _validation_payload(a):
+    v = getattr(a, 'validation', None)
+    if v is None:
+        return {'plan': None, 'result': None}
+    plan = v.plan or {}
+    return {'plan': {'created_at': plan.get('created_utc'), 'seed': plan.get('seed'), 'allocation': plan.get('allocation'),
+                     'strata_sizes': plan.get('strata_sizes')},
+            'n_sample': len(plan.get('samples') or []), 'result': v.result, 'summary': v.summary,
+            'imported_by': v.imported_by, 'imported_at': v.imported_at, 'reference_sha256': v.reference_sha256}
+
+
+class ValidationView(APIView):
+    """Mesure de fiabilité : état (GET) et tirage unique de l'échantillon (POST {total})."""
+    permission_classes = PERMS
+
+    def get(self, request, pk):
+        a = _get(request, pk)
+        if a is None:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        return Response(_validation_payload(a))
+
+    def post(self, request, pk):
+        from . import validation_service as vs
+        a = _get(request, pk)
+        if a is None:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        if a.status != 'done':
+            return Response({'detail': "L'analyse n'est pas terminée."}, status=status.HTTP_409_CONFLICT)
+        try:
+            vs.create(a, request.data.get('total'), request.user)
+        except vs.ValidationError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
+        a.refresh_from_db()
+        return Response(_validation_payload(a), status=status.HTTP_201_CREATED)
+
+
+class ValidationFileView(APIView):
+    """Fichiers pour les vérificateurs, sans niveau de risque ni score (vérification à l'aveugle)."""
+    permission_classes = PERMS
+
+    def get(self, request, pk, kind):
+        from django.http import HttpResponse
+        from . import validation_service as vs
+        a = _get(request, pk)
+        v = getattr(a, 'validation', None) if a is not None else None
+        if v is None or kind not in ('csv', 'geojson'):
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        name = f"echantillon_validation_{a.created_at:%Y-%m-%d}"
+        if kind == 'csv':
+            resp = HttpResponse(vs.field_csv(a, v.plan), content_type='text/csv; charset=utf-8')
+        else:
+            import json
+            resp = HttpResponse(json.dumps(vs.field_geojson(a, v.plan), ensure_ascii=False),
+                                content_type='application/geo+json')
+        resp['Content-Disposition'] = f'attachment; filename="{name}.{kind}"'
+        return resp
+
+
+class ValidationAnswersView(APIView):
+    """Import des vérifications remplies (CSV) et calcul de la fiabilité."""
+    permission_classes = PERMS
+
+    def post(self, request, pk):
+        from . import validation_service as vs
+        a = _get(request, pk)
+        if a is None:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        v = getattr(a, 'validation', None)
+        if v is None:
+            return Response({'detail': "Tirez d'abord l'échantillon de validation."}, status=status.HTTP_409_CONFLICT)
+        text = str(request.data.get('csv') or '')
+        if len(text) > 5_000_000:
+            return Response({'detail': 'Fichier trop lourd.'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            vs.import_answers(v, text, request.user.full_name or request.user.username)
+        except vs.ValidationError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        a.refresh_from_db()
+        return Response(_validation_payload(a))
+
+
+class HistoryView(APIView):
+    """Historique satellite (Earth Engine) : état et planches (GET), lancement (POST {scope: risque|parcelle})."""
+    permission_classes = PERMS
+
+    def get(self, request, pk):
+        from . import history_service as hs
+        a = _get(request, pk)
+        if a is None:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        recs = [{'parcel_key': r['parcel']['key'], 'label': r['parcel']['label'], 'risk': r['parcel'].get('risk'),
+                 'ndvi_text': r.get('ndvi_text', ''), 'drop': bool((r.get('ndvi') or {}).get('drop_after_cutoff')),
+                 'generated_utc': r.get('generated_utc')} for r in hs.records(a)]
+        return Response({**hs.status(a), 'records': recs})
+
+    def post(self, request, pk):
+        from . import history_service as hs
+        a = _get(request, pk)
+        if a is None:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        if a.status != 'done':
+            return Response({'detail': "L'analyse n'est pas terminée."}, status=status.HTTP_409_CONFLICT)
+        scope = 'parcelle' if request.data.get('scope') == 'parcelle' else 'risque'
+        try:
+            n = hs.start(a, scope, request.data.get('parcel_key'))
+        except hs.HistoryError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
+        return Response({'state': 'running', 'total': n}, status=status.HTTP_202_ACCEPTED)
+
+
+class HistoryPlancheView(APIView):
+    """Planche de l'historique satellite d'une parcelle (PNG)."""
+    permission_classes = PERMS
+
+    def get(self, request, pk):
+        from django.http import FileResponse
+        from . import history_service as hs
+        a = _get(request, pk)
+        path = hs.planche_path(a, request.query_params.get('parcel', '')) if a is not None else None
+        if path is None:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        return FileResponse(open(path, 'rb'), content_type='image/png')

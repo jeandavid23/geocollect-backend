@@ -23,7 +23,9 @@ TXT = {
         "3. Perte après 2020 : seules les pertes situées dans les pixels qui étaient forêt en 2020 sont comptées ; "
         "une même perte vue par plusieurs sources n'est comptée qu'une fois (union des pixels).",
         "4. Contexte : usage agricole établi avant la date butoir (cultures, perturbations antérieures), aires "
-        "protégées (WDPA, KBA), domaine forestier national (forêts classées, parcs, enclaves).",
+        "protégées (WDPA, KBA), domaine forestier national (forêts classées, parcs, enclaves). Comme dans WHISP, "
+        "les modèles de probabilité FDaP (cacao, palmier, hévéa) sont affichés et comptés dans le score mais ne "
+        "suffisent pas seuls à établir l'usage agricole.",
         "5. Classement : risque faible, à vérifier ou élevé, fixé par des règles qui suivent celles de l'outil WHISP "
         "de la FAO pour les cultures pérennes (cacao, café), avec une justification lisible.",
         "6. Score final (0 à 100) : somme des points apportés par CHAQUE couche selon un barème fixe et publié "
@@ -244,6 +246,9 @@ def score_rows(detail):
     return rows
 
 
+CORRECTION_SHORT = {"arrondi": "recalée (6 décimales)", "invalide": "réparée automatiquement"}
+
+
 def flat_row(r, decisions=None):
     """Ligne « à plat » d'une parcelle : toutes les colonnes de preuve (Excel, GeoJSON) — mêmes colonnes que GeoCollect."""
     c, e, ctx = r.get("classification") or {}, r.get("evidence") or {}, r.get("context") or {}
@@ -254,6 +259,7 @@ def flat_row(r, decisions=None):
         "identifiant": p.get("label") or r.get("id"), "code_producteur": p.get("producer_code", ""),
         "producteur": p.get("producer", ""), "village": p.get("village", ""),
         "surface_ha": e.get("area_ha", rep.get("area_ha")), "geometrie": rep.get("kind", ""),
+        "correction_geometrie": CORRECTION_SHORT.get((rep.get("correction") or {}).get("kind"), ""),
         "rejetee": "OUI" if r.get("rejected") else "NON", "motif_rejet": " ; ".join(r.get("reasons") or []),
         "risque": RISK_LABELS["fr"].get(c.get("risk"), ""), "score_convergence": c.get("score"),
         "detail_score": score_text(c.get("score_detail")),

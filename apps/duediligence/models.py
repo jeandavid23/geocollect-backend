@@ -105,3 +105,21 @@ class DDDecision(models.Model):
 
     class Meta:
         ordering = ['created_at']
+
+
+class DDValidation(models.Model):
+    """
+    Mesure de fiabilité d'une analyse (plugin Deforestation check, méthode d'Olofsson) : échantillon stratifié par
+    niveau de risque, tiré UNE fois (graine enregistrée), vérifié à l'aveugle, puis résultat avec intervalles de
+    confiance à 95 %.
+    """
+    analysis = models.OneToOneField(DDAnalysis, on_delete=models.CASCADE, related_name='validation')
+    created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.ForeignKey('accounts.User', null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    plan = models.JSONField(default=dict)                 # strates, allocation, graine, échantillon (avec la strate)
+    result = models.JSONField(null=True, blank=True)      # accuracy.estimate
+    summary = models.TextField(blank=True)
+    reference_csv = models.TextField(blank=True)          # fichier des vérifications tel que reçu (preuve)
+    reference_sha256 = models.CharField(max_length=64, blank=True)
+    imported_by = models.CharField(max_length=255, blank=True)
+    imported_at = models.DateTimeField(null=True, blank=True)

@@ -43,6 +43,11 @@ SCORE_WEIGHTS = {
     "predisturbance": -10,
 }
 
+# Cultures affichées et comptées dans le barème mais NON retenues pour le niveau de risque, comme WHISP
+# (lookup_datasets.csv : Cocoa_FDaP, Oil_palm_FDaP, Rubber_FDaP → use_for_risk = 0, openforis-whisp 3.0.0a25).
+# Les modèles FDaP ne décident donc pas seuls de la règle « usage agricole avant 2021 ».
+CROPS_NOT_FOR_RISK = frozenset({"cacao_fdap", "cacao", "palmier", "hevea"})
+
 # ── Paramètres réglementaires (paramètres, jamais codés en dur ailleurs) ────────────────────────────
 REGULATION = {
     "regulation": "Règlement (UE) 2023/1115 (EUDR)",

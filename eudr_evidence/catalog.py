@@ -18,7 +18,7 @@ HANSEN_HTTP = ("https://storage.googleapis.com/earthenginepartners-hansen/" + HA
 JRC_GFC2020_COG = ("https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/FOREST/GFC2020/LATEST/single-cog/"
                    "JRC_GFC2020_V4_COG.tif")
 JRC_GFT2020_COG = ("https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/FOREST/GFT2020/LATEST/single-cog/"
-                   "JRC_GFT2020_V1_cog.tif")
+                   "JRC_GFT2020_V2_COG.tif")   # V1 retirée par le JRC (404 le 2026-12-04) ; mêmes codes
 WORLDCOVER_2020_HTTP = ("https://esa-worldcover.s3.eu-central-1.amazonaws.com/v100/2020/map/"
                         "ESA_WorldCover_10m_2020_v100_{tile}_Map.tif")
 TMF_HTTP = "https://ies-ows.jrc.ec.europa.eu/iforce/tmf_v1/download.py?type=tile&dataset={dataset}&lat={lat}&lon={lon}"
@@ -125,7 +125,8 @@ SOURCES = {
         "citation": "Forest Data Partnership (2026). Cocoa probability model 2026a.",
         "roles": ["commodity"],
         "encoding": "probabilité 0-1 ; cacao en 2020 si > 0,54 (règle WHISP « Cocoa_FDaP », précision et rappel ≈ 94 %) ; "
-                    "dans le cache Earth Engine : 2 = cacao, 1 = non, 0 = hors couverture",
+                    "dans le cache Earth Engine : 2 = cacao, 1 = non, 0 = hors couverture ; "
+                    "information et score seulement, non retenu pour le niveau de risque (WHISP : use_for_risk = 0)",
         "gee": 'ee.ImageCollection("projects/forestdatapartnership/assets/cocoa/model_2026a") filtré sur 2020',
         "http": None, "http_kind": None,
         "verified": [WHISP_SOURCE],
@@ -148,15 +149,15 @@ SOURCES = {
     "gft2020": {
         "name": "JRC Global Forest Types 2020 (GFT)",
         "producer": "Commission européenne — Centre commun de recherche (JRC), Observatoire UE de la déforestation",
-        "resolution": "10 m", "period": "2020", "version": "V1",
+        "resolution": "10 m", "period": "2020", "version": "V2",
         "licence": "Réutilisation autorisée avec mention de la source (décision 2011/833/UE)",
-        "citation": "European Commission, Joint Research Centre (2026). Global Forest Types 2020, version 1.",
+        "citation": "European Commission, Joint Research Centre (2026). Global Forest Types 2020, version 2.",
         "roles": ["forest_type"],
         "encoding": "1 = forêt en régénération naturelle, 10 = forêt primaire, 20 = forêt plantée / plantation ; "
                     "information (WHISP ne l'utilise pas pour le risque des cultures pérennes)",
         "gee": 'ee.Image("JRC/GFC2020_subtypes/V1")',
         "http": JRC_GFT2020_COG, "http_kind": "cog",
-        "verified": [WHISP_SOURCE, JRC_GFT2020_COG + " (HTTP 200, 79,2 Go, COG lu par fenêtre, vérifié le 2026-11-19)"],
+        "verified": [WHISP_SOURCE, JRC_GFT2020_COG + " (HTTP 200, COG lu par fenêtre ; V2 vérifiée le 2026-12-04 : Taï = 10 primaire, 1 régénération)"],
     },
     "tmf_plantations": {
         "name": "JRC TMF — plantations (carte de transition, sous-types 81 à 86)",
@@ -228,9 +229,10 @@ SOURCES = {
     },
     "rdue_civ": {
         "name": "Domaine forestier national (forêts classées, parcs et réserves, enclaves)",
-        "producer": "SODEFOR / OIPR (données de l'opérateur)",
-        "resolution": "vecteur", "period": "en vigueur", "version": "base de l'opérateur",
-        "licence": "données privées de l'opérateur (jamais publiées)",
+        "producer": "SODEFOR / OIPR (base de l'opérateur, intégrée au plugin QGIS)",
+        "resolution": "vecteur", "period": "en vigueur",
+        "version": "base intégrée du 2026-11-25 : 210 forêts classées, 15 parcs et réserves, 29 enclaves",
+        "licence": "base de l'opérateur ; conditions de rediffusion à confirmer auprès des producteurs",
         "citation": "Base des forêts classées, parcs, réserves et enclaves de Côte d'Ivoire (données de l'opérateur).",
         "roles": ["national"], "gee": None, "http": None, "http_kind": None, "verified": ["base de l'opérateur"],
     },

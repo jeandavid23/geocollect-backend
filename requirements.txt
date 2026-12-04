@@ -9,6 +9,10 @@ Pillow==12.3.0
 rasterio==1.4.4
 numpy==2.4.6
 shapely==2.1.2
+# Livrables du plugin Deforestation check (rapport Excel coloré, Word, PDF) — dd_reports/
+xlsxwriter==3.3.3
+python-docx==1.2.0
+xhtml2pdf==0.2.16
 celery==5.3.6
 redis==5.0.8
 # Connexion avec Google (vérification des jetons d'identité)
